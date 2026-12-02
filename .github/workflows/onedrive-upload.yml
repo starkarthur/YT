@@ -1,1 +1,92 @@
-{"name":"onedrive-upload","permissions":{"contents":"read"},"concurrency":{"group":"onedrive-upload","cancel-in-progress":false},"jobs":{"youtube":{"runs-on":"ubuntu-24.04","environment":"veroeffentlichung-pruefung","timeout-minutes":90,"env":{"NUMMER":"${{ inputs.nummer }}"},"steps":[{"name":"Eingaben pr\u00fcfen","env":{"LINK":"${{ inputs.link }}","SUMME":"${{ inputs.sha256 }}"},"run":"[[ \"$NUMMER\" =~ ^L[0-9]{3}$ ]] || { echo \"Nummer ung\u00fcltig (L005)\"; exit 1; }\n[[ \"$SUMME\" =~ ^[0-9a-f]{64}$ ]] || { echo \"SHA-256 ung\u00fcltig\"; exit 1; }\n[[ \"$LINK\" =~ ^https://(1drv\\.ms|onedrive\\.live\\.com)/[A-Za-z0-9_./?=\\&%!:-]{5,400}$ ]] || { echo \"Link ung\u00fcltig\"; exit 1; }\n"},{"uses":"actions/checkout@v4","with":{"ref":"main","persist-credentials":false}},{"uses":"actions/checkout@v4","with":{"ref":"inhalt","path":"inhalt","persist-credentials":false}},{"name":"Video aus OneDrive laden und Pr\u00fcfsumme vergleichen","env":{"LINK":"${{ inputs.link }}","SUMME":"${{ inputs.sha256 }}"},"run":"mkdir -p video\nkodiert=$(printf '%s' \"$LINK\" | base64 -w0 | tr '/+' '_-' | tr -d '=')\ncurl -fL --retry 3 --max-time 3600 -o video/video.mp4 \"https://api.onedrive.com/v1.0/shares/u!${kodiert}/root/content\"\nist=$(sha256sum video/video.mp4 | cut -d' ' -f1)\necho \"Gr\u00f6\u00dfe: $(stat -c %s video/video.mp4) Bytes, SHA-256: $ist\"\n[[ \"$ist\" == \"$SUMME\" ]] || { echo \"Pr\u00fcfsumme passt NICHT zur gepr\u00fcften Endfassung \u2013 Abbruch\"; exit 1; }\n"},{"name":"Auf YouTube hochladen (mit Thumbnail)","working-directory":"07_Geschichtskanal/produktion","env":{"YT_CLIENT_ID":"${{ secrets.YT_CLIENT_ID }}","YT_CLIENT_SECRET":"${{ secrets.YT_CLIENT_SECRET }}","YT_REFRESH_TOKEN":"${{ secrets.YT_REFRESH_TOKEN }}"},"run":"python3 - <<'EOF'\nimport json, os, sys\nfrom pathlib import Path\nsys.path.insert(0, \".\")\nimport upload\nfrom plan_schema import lade_metadaten\nws = Path(os.environ[\"GITHUB_WORKSPACE\"])\nkanal = ws / \"inhalt\" / \"07_Geschichtskanal\" / \"Kanal\"\nmeta = lade_metadaten(kanal / f\"{os.environ['NUMMER']}.json\")\nkonf = json.loads(Path(\"konfig.json\").read_text(encoding=\"utf-8\"))[\"plattformen\"][\"youtube\"]\nr = upload.youtube(ws / \"video\" / \"video.mp4\", meta, konf)\nzeile = f\"YouTube: hochgeladen {r['url']} {r.get('hinweis', '')}\"\nbild = kanal / f\"{os.environ['NUMMER']}_thumbnail.png\"\nif bild.exists():\n    try:\n        tok = upload._form(\"https://oauth2.googleapis.com/token\", {\n            \"client_id\": os.environ[\"YT_CLIENT_ID\"], \"client_secret\": os.environ[\"YT_CLIENT_SECRET\"],\n            \"refresh_token\": os.environ[\"YT_REFRESH_TOKEN\"], \"grant_type\": \"refresh_token\"})[\"access_token\"]\n        upload._http(\"POST\", f\"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={r['id']}\",\n                      {\"Authorization\": f\"Bearer {tok}\", \"Content-Type\": \"image/png\"}, bild.read_bytes())\n        zeile += \" \u00b7 Thumbnail gesetzt\"\n    except Exception as fehler:\n        zeile += f\" \u00b7 Thumbnail NICHT gesetzt ({type(fehler).__name__}) \u2013 in YouTube Studio von Hand setzen\"\nprint(zeile)\nopen(os.environ[\"GITHUB_STEP_SUMMARY\"], \"a\").write(zeile + \"\\n\")\nEOF\n"}]}},"on":{"workflow_dispatch":{"inputs":{"link":{"description":"OneDrive-Freigabelink (1drv.ms oder onedrive.live.com)","required":true},"sha256":{"description":"SHA-256 der Endfassung laut Pr\u00fcfbericht","required":true},"nummer":{"description":"Langvideo-Nummer f\u00fcr die Texte (z. B. L005 -> Kanal/L005.json, Kanal/L005_thumbnail.png)","required":true}}}}}
+# Lädt ein lokal gerendertes Langvideo über einen OneDrive-Freigabelink EINMAL auf YouTube hoch (mit Thumbnail).
+# Nur von Hand startbar, Umgebung mit Pflicht-Klick. Die Prüfsumme muss zur geprüften Endfassung passen (Prüfbericht),
+# sonst bricht der Lauf ab. Den Freigabelink nach dem Upload in OneDrive wieder entfernen.
+# Ziel im Repo: .github/workflows/onedrive-upload.yml
+name: onedrive-upload
+on:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "OneDrive-Freigabelink (1drv.ms oder onedrive.live.com)"
+        required: true
+      sha256:
+        description: "SHA-256 der Endfassung laut Prüfbericht"
+        required: true
+      nummer:
+        description: "Langvideo-Nummer für die Texte (z. B. L005 -> Kanal/L005.json, Kanal/L005_thumbnail.png)"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: onedrive-upload
+  cancel-in-progress: false
+
+jobs:
+  youtube:
+    runs-on: ubuntu-24.04
+    environment: veroeffentlichung-pruefung
+    timeout-minutes: 90
+    env:
+      NUMMER: ${{ inputs.nummer }}
+    steps:
+      - name: Eingaben prüfen
+        env:
+          LINK: ${{ inputs.link }}
+          SUMME: ${{ inputs.sha256 }}
+        run: |
+          [[ "$NUMMER" =~ ^L[0-9]{3}$ ]] || { echo "Nummer ungültig (L005)"; exit 1; }
+          [[ "$SUMME" =~ ^[0-9a-f]{64}$ ]] || { echo "SHA-256 ungültig"; exit 1; }
+          [[ "$LINK" =~ ^https://(1drv\.ms|onedrive\.live\.com)/[A-Za-z0-9_./?=\&%!:-]{5,400}$ ]] || { echo "Link ungültig"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: inhalt
+          path: inhalt
+          persist-credentials: false
+      - name: Video aus OneDrive laden und Prüfsumme vergleichen
+        env:
+          LINK: ${{ inputs.link }}
+          SUMME: ${{ inputs.sha256 }}
+        run: |
+          mkdir -p video
+          kodiert=$(printf '%s' "$LINK" | base64 -w0 | tr '/+' '_-' | tr -d '=')
+          curl -fL --retry 3 --max-time 3600 -o video/video.mp4 "https://api.onedrive.com/v1.0/shares/u!${kodiert}/root/content"
+          ist=$(sha256sum video/video.mp4 | cut -d' ' -f1)
+          echo "Größe: $(stat -c %s video/video.mp4) Bytes, SHA-256: $ist"
+          [[ "$ist" == "$SUMME" ]] || { echo "Prüfsumme passt NICHT zur geprüften Endfassung – Abbruch"; exit 1; }
+      - name: Auf YouTube hochladen (mit Thumbnail)
+        working-directory: 07_Geschichtskanal/produktion
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          import upload
+          from plan_schema import lade_metadaten
+          ws = Path(os.environ["GITHUB_WORKSPACE"])
+          kanal = ws / "inhalt" / "07_Geschichtskanal" / "Kanal"
+          meta = lade_metadaten(kanal / f"{os.environ['NUMMER']}.json")
+          konf = json.loads(Path("konfig.json").read_text(encoding="utf-8"))["plattformen"]["youtube"]
+          r = upload.youtube(ws / "video" / "video.mp4", meta, konf)
+          zeile = f"YouTube: hochgeladen {r['url']} {r.get('hinweis', '')}"
+          bild = kanal / f"{os.environ['NUMMER']}_thumbnail.png"
+          if bild.exists():
+              try:
+                  tok = upload._form("https://oauth2.googleapis.com/token", {
+                      "client_id": os.environ["YT_CLIENT_ID"], "client_secret": os.environ["YT_CLIENT_SECRET"],
+                      "refresh_token": os.environ["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"})["access_token"]
+                  upload._http("POST", f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={r['id']}",
+                                {"Authorization": f"Bearer {tok}", "Content-Type": "image/png"}, bild.read_bytes())
+                  zeile += " · Thumbnail gesetzt"
+              except Exception as fehler:
+                  zeile += f" · Thumbnail NICHT gesetzt ({type(fehler).__name__}) – in YouTube Studio von Hand setzen"
+          print(zeile)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(zeile + "\n")
+          EOF
