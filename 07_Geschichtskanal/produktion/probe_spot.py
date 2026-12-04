@@ -44,6 +44,8 @@ VIDEO_USD_S = 0.0738        # Listenpreis 1080p (Higgsfield-Blog); 480p und 720p
 FAKTOR = {"480p": 0.35, "720p": 0.6, "1080p": 1.0}
 BILD_USD = 0.006
 EDIT_MODELL = "alibaba/qwen-image-3/edit"   # Bearbeitung vom Ausgangsbild ("aus"): gleicher Raum, gleiches Gerät
+MAGI_MODELL = "sand/magi-2/image-to-video"  # nur 1080p, 4–30 s, eine Erzeugung gleichzeitig (open.higgsfield.ai, 04.12.2026)
+MAGI_USD_S = 0.08                           # Listenpreis je Sekunde laut Plattform; gebucht wird das Höhere aus Abfrage und Liste
 MUSIK_MODELL = "music_v2_5"   # ElevenLabs Music, Abschnittsdauern werden eingehalten
 MUSIK_USD_MIN = 0.15          # Listenpreis API je Minute
 B, H, FPS = 1920, 1080, 30
@@ -113,15 +115,15 @@ class Spot:
             kennung = kurz(kennung, json.dumps(b["aus"]), EDIT_MODELL, b.get("groesse", "2k"))
         return [self.arbeit / f"bild_{name}_{kennung}_{n}.png" for n in range(1, int(b.get("anzahl", 1)) + 1)]
 
-    def edit_preis(self, eingabe: dict) -> float:
-        """Preis je bearbeitetem Bild über den Schätz-Endpunkt (kostenlos). Die Doku nennt keinen Listenpreis;
+    def edit_preis(self, eingabe: dict, modell: str = EDIT_MODELL) -> float:
+        """Preis einer Anfrage über den Schätz-Endpunkt (kostenlos). Die Doku nennt keinen Listenpreis;
         ohne Preis wird nichts erzeugt."""
         kopf = {"Authorization": f"Key {_schluessel('HIGGSFIELD_KEY')}"}
         try:
-            usd = float(http_json("POST", f"{Higgsfield.BASIS}/estimate/{EDIT_MODELL}", kopf, eingabe)["usd"])
+            usd = float(http_json("POST", f"{Higgsfield.BASIS}/estimate/{modell}", kopf, eingabe)["usd"])
         except Exception as ex:                     # unbekannte Antwortform, Netzfehler: lieber anhalten
-            sys.exit(f"Preisabfrage für {EDIT_MODELL} gescheitert ({lauf.maskiere(str(ex))[:120]}), nichts erzeugt")
-        print(f"Preisabfrage {EDIT_MODELL}: {usd:.4f} USD je Bild", flush=True)
+            sys.exit(f"Preisabfrage für {modell} gescheitert ({lauf.maskiere(str(ex))[:120]}), nichts erzeugt")
+        print(f"Preisabfrage {modell}: {usd:.4f} USD je Anfrage", flush=True)
         return usd
 
     def bilder(self) -> None:
@@ -217,6 +219,10 @@ class Spot:
         return r["public_url"]
 
     def clips(self) -> None:
+        modell = self.spec.get("video_modell", VIDEO_MODELL)       # "video_modell": "sand/magi-2/image-to-video"
+        magi = modell == MAGI_MODELL
+        if magi and self.aufl != "1080p" and not self.probe:
+            sys.exit("MAGI-2 gibt es nur in 1080p: mit --aufloesung 1080p starten (kein billiger Entwurf möglich)")
         offen = {n for n in self.spec.get("clips", {}) if not self.fertig(self.clip_datei(n))}
         while offen:
             bereit = [n for n in sorted(offen) if not self.spec["clips"][n]["von"].startswith("ende:")
@@ -232,25 +238,30 @@ class Spot:
                        "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(ziel))
                     continue
                 eingabe = {"image_url": self.start_url(c["von"]), "prompt": c["prompt"], "duration": int(c["dauer"]),
-                           "resolution": self.aufl, "generate_audio": True}
+                           "resolution": self.aufl, "generate_audio": bool(c.get("ton_erzeugen", True))}
                 if c.get("bis"):
                     eingabe["end_image_url"] = self.bild_ref(c["bis"])[1]
-                self.zahlen(ziel.stem, VIDEO_USD_S * c["dauer"] * FAKTOR[self.aufl])
+                if magi:                             # Preis vorher abfragen; nie weniger buchen als 0,08 USD je Sekunde
+                    eingabe["aspect_ratio"] = c.get("format", "16:9")
+                    self.zahlen(ziel.stem, max(self.edit_preis(eingabe, modell), MAGI_USD_S * int(c["dauer"])))
+                else:
+                    self.zahlen(ziel.stem, VIDEO_USD_S * c["dauer"] * FAKTOR[self.aufl])
                 auftraege.append((n, ziel, eingabe))
             if auftraege:
                 def machen(a):
                     n, ziel, eingabe = a
-                    for versuch in (1, 2, 3):      # Fehlalarme der Inhaltsprüfung und Ausfälle: neu würfeln
+                    versuche = (1,) if magi else (1, 2, 3)   # MAGI-2: kein zweiter Versuch, sonst doppelte Kosten möglich
+                    for versuch in versuche:       # Fehlalarme der Inhaltsprüfung und Ausfälle: neu würfeln
                         try:
-                            r = Higgsfield()._lauf(VIDEO_MODELL, eingabe, max_warten_s=1500)
+                            r = Higgsfield()._lauf(modell, eingabe, max_warten_s=1500)
                             break
                         except AnbieterFehler as ex:
                             print(f"Clip {n}: Versuch {versuch} abgelehnt ({lauf.maskiere(str(ex))[:90]})", flush=True)
-                            if versuch == 3:
+                            if versuch == versuche[-1]:
                                 raise
                     lade_datei(r["video"]["url"], ziel)
                     print(f"Clip {n} fertig", flush=True)
-                with ThreadPoolExecutor(max_workers=4) as pool:
+                with ThreadPoolExecutor(max_workers=1 if magi else 4) as pool:   # MAGI-2: eine Erzeugung gleichzeitig
                     list(pool.map(machen, auftraege))
             offen -= set(bereit)
 
