@@ -43,6 +43,7 @@ VIDEO_MODELL = "bytedance/seedance-2.5/image-to-video"
 VIDEO_USD_S = 0.0738        # Listenpreis 1080p (Higgsfield-Blog); 480p und 720p grob geschätzt
 FAKTOR = {"480p": 0.35, "720p": 0.6, "1080p": 1.0}
 BILD_USD = 0.006
+EDIT_MODELL = "alibaba/qwen-image-3/edit"   # Bearbeitung vom Ausgangsbild ("aus"): gleicher Raum, gleiches Gerät
 MUSIK_MODELL = "music_v2_5"   # ElevenLabs Music, Abschnittsdauern werden eingehalten
 MUSIK_USD_MIN = 0.15          # Listenpreis API je Minute
 B, H, FPS = 1920, 1080, 30
@@ -108,10 +109,25 @@ class Spot:
         if "datei" in b:
             inhalt = hashlib.sha1((Path(__file__).parent / b["datei"]).read_bytes()).hexdigest()
         kennung = kurz(b.get("prompt", ""), b.get("url", ""), b.get("format", "16:9"), inhalt)
+        if "aus" in b:                              # nur für bearbeitete Bilder; alte Namen bleiben gleich
+            kennung = kurz(kennung, json.dumps(b["aus"]), EDIT_MODELL, b.get("groesse", "2k"))
         return [self.arbeit / f"bild_{name}_{kennung}_{n}.png" for n in range(1, int(b.get("anzahl", 1)) + 1)]
 
+    def edit_preis(self, eingabe: dict) -> float:
+        """Preis je bearbeitetem Bild über den Schätz-Endpunkt (kostenlos). Die Doku nennt keinen Listenpreis;
+        ohne Preis wird nichts erzeugt."""
+        kopf = {"Authorization": f"Key {_schluessel('HIGGSFIELD_KEY')}"}
+        try:
+            usd = float(http_json("POST", f"{Higgsfield.BASIS}/estimate/{EDIT_MODELL}", kopf, eingabe)["usd"])
+        except Exception as ex:                     # unbekannte Antwortform, Netzfehler: lieber anhalten
+            sys.exit(f"Preisabfrage für {EDIT_MODELL} gescheitert ({lauf.maskiere(str(ex))[:120]}), nichts erzeugt")
+        print(f"Preisabfrage {EDIT_MODELL}: {usd:.4f} USD je Bild", flush=True)
+        return usd
+
     def bilder(self) -> None:
-        for name, b in self.spec.get("bilder", {}).items():
+        alle = self.spec.get("bilder", {})
+        for name in sorted(alle, key=lambda n: "aus" in alle[n]):      # bearbeitete Bilder nach ihren Vorlagen
+            b = alle[name]
             dateien = self.bild_dateien(name)
             schluessel = "urls:" + dateien[0].name
             if all(d.exists() for d in dateien) and schluessel in self.zustand:
@@ -128,6 +144,18 @@ class Spot:
                 dateien[0].write_bytes(quelle.read_bytes())
                 urls = [self.hochladen(quelle)]
                 print(f"Bild {name}: {b['datei']} hochgeladen", flush=True)
+            elif "aus" in b:                        # Bearbeitung: "aus": "bild:haupt" oder Liste mit bis zu drei Vorlagen
+                vorlagen = [b["aus"]] if isinstance(b["aus"], str) else list(b["aus"])
+                eingabe = {"image_urls": [self.bild_ref(v)[1] for v in vorlagen], "prompt": b["prompt"],
+                           "aspect_ratio": b.get("format", "16:9"), "resolution": b.get("groesse", "2k"),
+                           "prompt_extend": False, "enable_thinking": False}
+                self.zahlen(f"bild_{name}", self.edit_preis(eingabe) * len(dateien))
+                urls = []
+                for n, d in enumerate(dateien, 1):  # je Anfrage ein Bild, Varianten über den Startwert
+                    r = self.hf._lauf(EDIT_MODELL, {**eingabe, "seed": 1000 + n})
+                    urls.append(r["images"][0]["url"])
+                    lade_datei(urls[-1], d)
+                print(f"Bild {name}: {len(urls)} bearbeitete Varianten fertig", flush=True)
             else:
                 if len(dateien) not in (1, 4):
                     sys.exit(f"Bild {name}: anzahl muss 1 oder 4 sein")
