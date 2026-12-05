@@ -1,0 +1,66 @@
+# Erzählstimme für die Dokumaschine (ElevenLabs, kapitelweise mit Zeitmarken, je Einstellung geschnitten).
+# Nur von Hand startbar, OHNE Upload. Kosten: Zeichen aus dem ElevenLabs-Abo; Grenze steht im Auftrag (grenze_zeichen).
+# Mit probe=true entsteht nur Stille (Technikprobe ohne Kosten). Mit kapitel lässt sich erst ein Kapitel als Probe sprechen.
+# Ziel im Repo: .github/workflows/doku-stimme.yml
+name: doku-stimme
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: "Auftrag als JSON-Text (id, voice_id, modell, grenze_zeichen, kapitel[])"
+        required: true
+      kapitel:
+        description: "Optional: nur diese Kapitel, z. B. 0 oder 0,1 (leer = alle)"
+        required: false
+        default: ""
+      probe:
+        description: "Nur Technik testen, ohne ElevenLabs und ohne Kosten"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: doku-stimme
+  cancel-in-progress: false
+
+jobs:
+  stimme:
+    if: vars.GK_PAUSE != 'ja'
+    runs-on: ubuntu-24.04
+    environment: produktion
+    timeout-minutes: 30
+    env:
+      GK_ARBEIT: ${{ github.workspace }}/arbeit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Eingaben prüfen
+        env:
+          KAPITEL: ${{ inputs.kapitel }}
+        run: |
+          [[ -z "$KAPITEL" || "$KAPITEL" =~ ^[0-9]{1,2}(,[0-9]{1,2}){0,19}$ ]] || { echo "Kapitel ungültig"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Stimme sprechen und schneiden
+        working-directory: 07_Geschichtskanal/produktion
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENKEY }}
+          DOKU_SPEC: ${{ inputs.spec }}
+          KAPITEL: ${{ inputs.kapitel }}
+          PROBE: ${{ inputs.probe }}
+        run: |
+          args=()
+          [[ -n "$KAPITEL" ]] && args+=(--kapitel "$KAPITEL")
+          [[ "$PROBE" == "true" ]] && args+=(--probe)
+          python doku_stimme.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doku-stimme-ergebnis
+          path: arbeit/doku_stimme/*
+          retention-days: 14
+          if-no-files-found: warn
