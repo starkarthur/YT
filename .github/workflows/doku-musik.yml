@@ -1,0 +1,66 @@
+# Musik für die Dokumaschine (ElevenLabs Music, eigens komponierte Stücke mit festen Abschnittsdauern).
+# Nur von Hand startbar, OHNE Upload. Kosten: Credits aus dem ElevenLabs-Abo; Grenze steht im Auftrag (grenze_sekunden).
+# Mit probe=true entsteht nur ein Sinuston (Technikprobe ohne Kosten). Mit nur lässt sich erst ein Stück als Probe erzeugen.
+# Ziel im Repo: .github/workflows/doku-musik.yml
+name: doku-musik
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: "Auftrag als JSON-Text (id, grenze_sekunden, stuecke[])"
+        required: true
+      nur:
+        description: "Optional: nur diese Stücke, z. B. A oder A,B (leer = alle)"
+        required: false
+        default: ""
+      probe:
+        description: "Nur Technik testen, ohne ElevenLabs und ohne Kosten"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: doku-musik
+  cancel-in-progress: false
+
+jobs:
+  musik:
+    if: vars.GK_PAUSE != 'ja'
+    runs-on: ubuntu-24.04
+    environment: produktion
+    timeout-minutes: 45
+    env:
+      GK_ARBEIT: ${{ github.workspace }}/arbeit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Eingaben prüfen
+        env:
+          NUR: ${{ inputs.nur }}
+        run: |
+          [[ -z "$NUR" || "$NUR" =~ ^[A-Za-z0-9]{1,12}(,[A-Za-z0-9]{1,12}){0,9}$ ]] || { echo "Auswahl ungültig"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Musik komponieren
+        working-directory: 07_Geschichtskanal/produktion
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENKEY }}
+          DOKU_MUSIK: ${{ inputs.spec }}
+          NUR: ${{ inputs.nur }}
+          PROBE: ${{ inputs.probe }}
+        run: |
+          args=()
+          [[ -n "$NUR" ]] && args+=(--nur "$NUR")
+          [[ "$PROBE" == "true" ]] && args+=(--probe)
+          python doku_musik.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doku-musik-ergebnis
+          path: arbeit/doku_musik/*
+          retention-days: 14
+          if-no-files-found: warn
