@@ -40,8 +40,11 @@ from anbieter import AnbieterFehler, Higgsfield, _http, _schluessel, http_json, 
 
 BILD_MODELL = "higgsfield-ai/soul/v2/standard"
 VIDEO_MODELL = "bytedance/seedance-2.5/image-to-video"
-VIDEO_USD_S = 0.0738        # Listenpreis 1080p (Higgsfield-Blog); 480p und 720p grob geschätzt
+VIDEO_USD_S = 0.0738        # alter Listenpreis aus dem Blog, nur noch als allerletzte Untergrenze
 FAKTOR = {"480p": 0.35, "720p": 0.6, "1080p": 1.0}
+# Echte Preise Seedance 2.5 Bild-zu-Video je Sekunde, abgelesen auf der Abrechnungsseite im Konto (05.12.2026).
+# Gebucht wird nie weniger als das; für 720p ist kein Preis bekannt, dort bricht der Lauf ab.
+SEEDANCE_USD_S = {"480p": 0.1177, "1080p": 0.6518}
 BILD_USD = 0.006
 EDIT_MODELL = "alibaba/qwen-image-3/edit"   # Bearbeitung vom Ausgangsbild ("aus"): gleicher Raum, gleiches Gerät
 MAGI_MODELL = "sand/magi-2/image-to-video"  # nur 1080p, 4–30 s, eine Erzeugung gleichzeitig (open.higgsfield.ai, 04.12.2026)
@@ -115,16 +118,32 @@ class Spot:
             kennung = kurz(kennung, json.dumps(b["aus"]), EDIT_MODELL, b.get("groesse", "2k"))
         return [self.arbeit / f"bild_{name}_{kennung}_{n}.png" for n in range(1, int(b.get("anzahl", 1)) + 1)]
 
-    def edit_preis(self, eingabe: dict, modell: str = EDIT_MODELL) -> float:
-        """Preis einer Anfrage über den Schätz-Endpunkt (kostenlos). Die Doku nennt keinen Listenpreis;
-        ohne Preis wird nichts erzeugt."""
+    def edit_preis(self, eingabe: dict, modell: str = EDIT_MODELL, pflicht: bool = True) -> float | None:
+        """Fragt den Preis einer Anfrage ab. Mit pflicht=False gibt es None zurück, wenn die Antwort keinen Preis nennt
+        (die Abfrage für Seedance antwortete am 05.12.2026 ohne das Feld usd); der Aufrufer bucht dann den Listenpreis."""
         kopf = {"Authorization": f"Key {_schluessel('HIGGSFIELD_KEY')}"}
         try:
-            usd = float(http_json("POST", f"{Higgsfield.BASIS}/estimate/{modell}", kopf, eingabe)["usd"])
-        except Exception as ex:                     # unbekannte Antwortform, Netzfehler: lieber anhalten
-            sys.exit(f"Preisabfrage für {modell} gescheitert ({lauf.maskiere(str(ex))[:120]}), nichts erzeugt")
-        print(f"Preisabfrage {modell}: {usd:.4f} USD je Anfrage", flush=True)
-        return usd
+            antwort = http_json("POST", f"{Higgsfield.BASIS}/estimate/{modell}", kopf, eingabe)
+        except Exception as ex:  # noqa: BLE001
+            if pflicht:
+                sys.exit(f"Preisabfrage für {modell} gescheitert ({lauf.maskiere(str(ex))[:120]}), nichts erzeugt")
+            print(f"Preisabfrage {modell}: gescheitert ({lauf.maskiere(str(ex))[:120]}), es gilt der Listenpreis", flush=True)
+            return None
+        quelle = antwort.get("estimate", antwort) if isinstance(antwort, dict) else {}
+        for feld in ("usd", "price_usd", "cost_usd", "amount_usd", "price", "cost"):
+            if isinstance(quelle, dict) and isinstance(quelle.get(feld), (int, float, str)):
+                try:
+                    usd = float(quelle[feld])
+                except ValueError:
+                    continue
+                print(f"Preisabfrage {modell}: {usd:.4f} USD je Anfrage (Feld {feld})", flush=True)
+                return usd
+        felder = sorted(antwort)[:12] if isinstance(antwort, dict) else type(antwort).__name__
+        zahlen = {k: v for k, v in antwort.items() if isinstance(v, (int, float))} if isinstance(antwort, dict) else {}
+        print(f"Preisabfrage {modell}: kein Preisfeld in der Antwort, Felder {felder}, Zahlen {zahlen}", flush=True)
+        if pflicht:
+            sys.exit(f"Preisabfrage für {modell} gescheitert ('usd'), nichts erzeugt")
+        return None
 
     def bilder(self) -> None:
         alle = self.spec.get("bilder", {})
@@ -245,8 +264,10 @@ class Spot:
                     eingabe["aspect_ratio"] = c.get("format", "16:9")
                     self.zahlen(ziel.stem, max(self.edit_preis(eingabe, modell), MAGI_USD_S * int(c["dauer"])))
                 else:                               # echter Preis statt Schätzung (05.12.2026: 480p kostete das 4,6-Fache)
-                    self.zahlen(ziel.stem, max(self.edit_preis(eingabe, modell),
-                                               VIDEO_USD_S * c["dauer"] * FAKTOR[self.aufl]))
+                    if self.aufl not in SEEDANCE_USD_S:
+                        sys.exit(f"Für {self.aufl} ist kein Seedance-Preis hinterlegt, nichts erzeugt")
+                    abfrage = self.edit_preis(eingabe, modell, pflicht=False)
+                    self.zahlen(ziel.stem, max(abfrage or 0.0, SEEDANCE_USD_S[self.aufl] * int(c["dauer"])))
                 auftraege.append((n, ziel, eingabe))
             if auftraege:
                 def machen(a):
