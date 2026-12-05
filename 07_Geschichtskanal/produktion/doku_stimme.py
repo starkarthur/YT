@@ -61,8 +61,14 @@ def lies_spec() -> dict:
     return spec
 
 
-def konto() -> tuple[int, int]:
-    r = http_json("GET", f"{API}/v1/user/subscription", {"xi-api-key": _schluessel("ELEVENLABS_API_KEY")})
+def konto() -> tuple[int, int] | None:
+    """Verbrauchte Zeichen und Grenze des Abos. None, wenn der Schlüssel den Kontostand nicht lesen darf (HTTP 401/403):
+    Dann gilt allein die Zeichengrenze im Auftrag, und der Verbrauch ist auf der ElevenLabs-Seite nachzusehen."""
+    try:
+        r = http_json("GET", f"{API}/v1/user/subscription", {"xi-api-key": _schluessel("ELEVENLABS_API_KEY")})
+    except AnbieterFehler as e:
+        print("Kontostand nicht lesbar:", str(e)[:160])
+        return None
     return int(r.get("character_count", 0)), int(r.get("character_limit", 0))
 
 
@@ -156,12 +162,13 @@ def main() -> int:
         if n > 2000:
             sys.exit(f"Kapitel {k['nr']}: {n} Zeichen, mehr als 2000 je Anfrage sind laut Dokumentation unzuverlässig – Kapitel teilen")
     ARBEIT.mkdir(parents=True, exist_ok=True)
-    vorher = (0, 0)
+    vorher = None
     if not a.probe:
         vorher = konto()
-        print(f"Konto vorher: {vorher[0]} von {vorher[1]} Zeichen verbraucht; dieser Lauf: {zeichen} Zeichen Text")
-        if vorher[1] and vorher[1] - vorher[0] < zeichen:
-            sys.exit("Guthaben im ElevenLabs-Abo reicht nicht für diesen Lauf")
+        if vorher:
+            print(f"Konto vorher: {vorher[0]} von {vorher[1]} Zeichen verbraucht; dieser Lauf: {zeichen} Zeichen Text")
+            if vorher[1] and vorher[1] - vorher[0] < zeichen:
+                sys.exit("Guthaben im ElevenLabs-Abo reicht nicht für diesen Lauf")
     alle = sorted(spec["kapitel"], key=lambda k: k["nr"])
     auftrag, zeiten, zeilen, fehler = [], {}, [], []
     for k in kapitel:
@@ -177,15 +184,18 @@ def main() -> int:
             fehler.append(f"Kapitel {k['nr']}: {type(e).__name__}: {e}")
             print("FEHLER", fehler[-1])
             break   # nach dem ersten Fehler nichts weiter erzeugen (keine Zeichen verbrauchen, die niemand nutzt)
-    nachher = vorher if a.probe else konto()
+    nachher = None if a.probe else konto()
+    verbraucht = nachher[0] - vorher[0] if vorher and nachher else None
     bericht = {"id": spec["id"], "modell": spec["modell"], "probe": a.probe, "kapitel": [k["nr"] for k in kapitel], "zeichen_text": zeichen,
-               "konto_vorher": vorher[0], "konto_nachher": nachher[0], "verbraucht": nachher[0] - vorher[0], "konto_grenze": nachher[1],
+               "konto_vorher": vorher[0] if vorher else None, "konto_nachher": nachher[0] if nachher else None, "verbraucht": verbraucht,
+               "konto_grenze": nachher[1] if nachher else None,
                "sekunden": round(sum(z["sekunden"] for z in zeilen), 1), "einstellungen": zeilen, "fehler": fehler}
     (ARBEIT / "bericht.json").write_text(json.dumps(bericht, ensure_ascii=False, indent=1), encoding="utf-8")
     (ARBEIT / "auftrag.json").write_text(json.dumps({"id": spec["id"], "abschnitte": auftrag, "zeichen": zeichen}, ensure_ascii=False, indent=1), encoding="utf-8")
     (ARBEIT / "zeiten.json").write_text(json.dumps(zeiten, ensure_ascii=False), encoding="utf-8")
     zeile = (f"doku-stimme {spec['id']}: {len(zeilen)} Einstellungen, {bericht['sekunden']} s, {zeichen} Zeichen Text, "
-             f"laut Konto verbraucht: {bericht['verbraucht']} (Stand {nachher[0]} von {nachher[1]})" + (f" · FEHLER: {fehler}" if fehler else ""))
+             + (f"laut Konto verbraucht: {verbraucht} (Stand {nachher[0]} von {nachher[1]})" if nachher and vorher else "Kontostand nicht lesbar")
+             + (f" · FEHLER: {fehler}" if fehler else ""))
     print(zeile)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(zeile + "\n")
