@@ -244,8 +244,9 @@ class Spot:
                 if magi:                             # Preis vorher abfragen; nie weniger buchen als 0,08 USD je Sekunde
                     eingabe["aspect_ratio"] = c.get("format", "16:9")
                     self.zahlen(ziel.stem, max(self.edit_preis(eingabe, modell), MAGI_USD_S * int(c["dauer"])))
-                else:
-                    self.zahlen(ziel.stem, VIDEO_USD_S * c["dauer"] * FAKTOR[self.aufl])
+                else:                               # echter Preis statt Schätzung (05.12.2026: 480p kostete das 4,6-Fache)
+                    self.zahlen(ziel.stem, max(self.edit_preis(eingabe, modell),
+                                               VIDEO_USD_S * c["dauer"] * FAKTOR[self.aufl]))
                 auftraege.append((n, ziel, eingabe))
             if auftraege:
                 def machen(a):
